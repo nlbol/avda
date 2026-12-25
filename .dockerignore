@@ -1,0 +1,10 @@
+.git
+.github
+.vscode
+wails-build/bin
+dist
+frontend/node_modules
+frontend/dist
+*.deb
+*.log
+.tmp

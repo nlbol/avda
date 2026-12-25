@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IMAGE_NAME="avda-builder"
+IMAGE_TAG="ubuntu24.04"
+IMAGE_REF="${IMAGE_NAME}:${IMAGE_TAG}"
+CONTAINER_BASE="avda-builder-ubuntu2404"
+
+usage() {
+  cat <<'EOF'
+Usage: ./build [options]
+
+Build AVDA and generate a Debian package inside an Ubuntu 24.04 container.
+
+Options:
+  --engine podman|docker   Container engine to use (default: auto-detect, prefers podman)
+  --rebuild                Rebuild the container image before building
+  --clean                  Remove temporary build artifacts (wails-build/bin, temp .deb files)
+  --build-only             Compile only (no .deb, no standalone binary export)
+  --package-only           Package .deb from an existing wails-build/bin/avda (no compile)
+  --shell                  Open an interactive shell inside the build container
+  --help                   Show this help
+
+Environment:
+  CONTAINER_ENGINE         Same as --engine
+
+Examples:
+  ./build
+  ./build --engine podman
+  ./build --engine docker
+  ./build --rebuild
+  ./build --clean
+  ./build --shell
+EOF
+}
+
+log() { printf '[build] %s\n' "$*"; }
+err() { printf '[build] ERROR: %s\n' "$*" >&2; }
+
+ENGINE="${CONTAINER_ENGINE:-}"
+REBUILD=0
+CLEAN=0
+BUILD_ONLY=0
+PACKAGE_ONLY=0
+SHELL_MODE=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --engine)
+      ENGINE="${2:-}"; shift 2 ;;
+    --rebuild) REBUILD=1; shift ;;
+    --clean) CLEAN=1; shift ;;
+    --build-only) BUILD_ONLY=1; shift ;;
+    --package-only) PACKAGE_ONLY=1; shift ;;
+    --shell) SHELL_MODE=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) err "Unknown argument: $1"; usage >&2; exit 2 ;;
+  esac
+done
+
+if [ "$BUILD_ONLY" -eq 1 ] && [ "$PACKAGE_ONLY" -eq 1 ]; then
+  err "--build-only and --package-only are mutually exclusive"
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$SCRIPT_DIR"
+cd "$REPO_ROOT"
+
+# Output: .deb goes to repo root (no dist/ directory)
+if ! touch "$REPO_ROOT/.write-test" 2>/dev/null; then
+  err "Repository root is not writable: $REPO_ROOT"
+  err "Fix ownership/permissions on the host and retry (no sudo)."
+  exit 1
+fi
+rm -f "$REPO_ROOT/.write-test"
+
+clean_artifacts() {
+  log "Cleaning temporary build artifacts..."
+  # Remove temporary package files in repo root (never final .deb unless explicitly requested in future)
+  find "$REPO_ROOT" -maxdepth 1 -type f -name '.avda_*.deb.tmp' -print -delete || true
+  # Remove standalone generated binary if left by previous builds
+  if [ -f "$REPO_ROOT/avda" ]; then
+    log "Removing $REPO_ROOT/avda"
+    rm -f "$REPO_ROOT/avda"
+  fi
+  # Remove intermediate wails build output
+  if [ -d "$REPO_ROOT/wails-build/bin" ]; then
+    log "Removing $REPO_ROOT/wails-build/bin"
+    rm -rf "$REPO_ROOT/wails-build/bin"
+  fi
+  log "Clean complete."
+}
+
+if [ "$CLEAN" -eq 1 ] && [ "$BUILD_ONLY" -eq 0 ] && [ "$PACKAGE_ONLY" -eq 0 ] && [ "$SHELL_MODE" -eq 0 ] && [ "$REBUILD" -eq 0 ]; then
+  # clean-only invocation
+  clean_artifacts
+  exit 0
+fi
+if [ "$CLEAN" -eq 1 ]; then
+  clean_artifacts
+fi
+
+# --- Engine detection ---
+engine_works() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || return 1
+  # Verify it actually works without root
+  "$cmd" info >/dev/null 2>&1
+}
+
+select_engine() {
+  local requested="$1"
+  if [ -n "$requested" ]; then
+    case "$requested" in
+      podman|docker) ;;
+      *) err "Invalid engine '$requested' (expected podman or docker)"; exit 2 ;;
+    esac
+    if ! command -v "$requested" >/dev/null 2>&1; then
+      err "Requested engine '$requested' is not installed."
+      exit 1
+    fi
+    if ! "$requested" info >/dev/null 2>&1; then
+      err "Requested engine '$requested' is installed but not usable by the current user."
+      err "Ensure it is configured for rootless use (no sudo)."
+      exit 1
+    fi
+    printf '%s\n' "$requested"
+    return 0
+  fi
+
+  if engine_works podman; then
+    printf '%s\n' "podman"
+    return 0
+  fi
+  if engine_works docker; then
+    printf '%s\n' "docker"
+    return 0
+  fi
+
+  err "No usable container engine found."
+  err "Install Podman (preferred) or Docker and configure rootless access."
+  err "  Podman (Ubuntu): sudo apt-get install -y podman"
+  err "  Docker: https://docs.docker.com/engine/install/ (configure rootless mode)"
+  exit 1
+}
+
+ENGINE="$(select_engine "$ENGINE")"
+log "Using container engine: $ENGINE"
+
+# --- Validate required files ---
+for f in Dockerfile scripts/container-build.sh wails.json go.mod; do
+  if [ ! -f "$REPO_ROOT/$f" ]; then
+    err "Required file missing: $f"
+    exit 1
+  fi
+done
+
+# --- Image build ---
+image_exists() {
+  "$ENGINE" image inspect "$IMAGE_REF" >/dev/null 2>&1
+}
+
+if [ "$REBUILD" -eq 1 ] || ! image_exists; then
+  log "Building image $IMAGE_REF (this may take a while)..."
+  # Pass source/version labels when available
+  VERSION="$(sed -n 's/.*"productVersion"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/wails.json" | head -n1)"
+  BUILD_ARGS=()
+  if [ -n "$VERSION" ]; then
+    BUILD_ARGS+=(--label "org.opencontainers.image.version=$VERSION")
+  fi
+  BUILD_ARGS+=(--label "org.opencontainers.image.source=https://github.com/nlbol/avda")
+  "$ENGINE" build "${BUILD_ARGS[@]}" -t "$IMAGE_REF" -f "$REPO_ROOT/Dockerfile" "$REPO_ROOT"
+  log "Image built: $IMAGE_REF"
+else
+  log "Image already exists: $IMAGE_REF (use --rebuild to force rebuild)"
+fi
+
+# --- Container run ---
+CONTAINER_NAME="${CONTAINER_BASE}-$(date +%s)-$$"
+HOST_UID="$(id -u)"
+HOST_GID="$(id -g)"
+
+# SELinux label for output mount (Podman only, when enforcing)
+SELINUX_SUFFIX=""
+if [ "$ENGINE" = "podman" ]; then
+  if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null || true)" = "Enforcing" ]; then
+    SELINUX_SUFFIX=":Z"
+  fi
+fi
+
+RUN_ARGS=(
+  --name "$CONTAINER_NAME"
+  --rm
+  --init
+  -e HOME=/tmp/home
+  -e GOCACHE=/tmp/gocache
+  -e GOMODCACHE=/tmp/gomodcache
+  -e npm_config_cache=/tmp/npmcache
+  -v "$REPO_ROOT:/workspace:ro"
+  -v "$REPO_ROOT:/host-root:rw${SELINUX_SUFFIX}"
+  -w /workspace
+)
+
+if [ "$ENGINE" = "docker" ]; then
+  RUN_ARGS+=(--user "${HOST_UID}:${HOST_GID}")
+elif [ "$ENGINE" = "podman" ]; then
+  # keep-id maps host UID/GID into the container for rootless podman
+  RUN_ARGS+=(--userns=keep-id --user "${HOST_UID}:${HOST_GID}")
+fi
+
+if [ -t 0 ] && [ -t 1 ]; then
+  RUN_ARGS+=(-it)
+fi
+
+cleanup_container() {
+  # --rm handles most cases; this is a safety net for interrupted runs
+  if [ "${ENGINE:-}" != "" ] && [ "${CONTAINER_NAME:-}" != "" ]; then
+    "$ENGINE" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_container EXIT INT TERM HUP
+
+if [ "$SHELL_MODE" -eq 1 ]; then
+  log "Opening interactive shell in container ($IMAGE_REF)..."
+  "$ENGINE" run "${RUN_ARGS[@]}" --entrypoint /bin/bash "$IMAGE_REF"
+  exit 0
+fi
+
+# Build command inside container
+INNER_ARGS=(/workspace/scripts/container-build.sh --source /workspace --output /host-root)
+if [ "$BUILD_ONLY" -eq 1 ]; then
+  INNER_ARGS+=(--build-only)
+fi
+if [ "$PACKAGE_ONLY" -eq 1 ]; then
+  INNER_ARGS+=(--package-only)
+fi
+
+log "Starting build in container: $CONTAINER_NAME"
+"$ENGINE" run "${RUN_ARGS[@]}" --entrypoint /bin/bash "$IMAGE_REF" -c 'exec "$@"' -- "${INNER_ARGS[@]}"
+
+# --- Summary ---
+log "Compilation successful."
+FOUND_DEB=0
+DEB_PATH=""
+
+while IFS= read -r -d '' f; do
+  FOUND_DEB=1
+  DEB_PATH="$f"
+  printf '  - %s (%s)\n' "$(basename "$f")" "$(du -h "$f" | awk '{print $1}')"
+done < <(find "$REPO_ROOT" -maxdepth 1 -type f -name 'avda_*_*.deb' -print0 | sort -z)
+
+if [ "$BUILD_ONLY" -eq 1 ]; then
+  log "Build finished (build-only, no package exported)."
+  exit 0
+fi
+
+if [ "$FOUND_DEB" -eq 0 ]; then
+  err "No .deb package found in $REPO_ROOT"
+  exit 1
+fi
+
+# Ensure no standalone binary was left in repo root
+if [ -f "$REPO_ROOT/avda" ]; then
+  err "Unexpected standalone binary found at $REPO_ROOT/avda"
+  exit 1
+fi
+
+# Show package info for .deb if available
+if command -v dpkg-deb >/dev/null 2>&1; then
+  for deb in "$REPO_ROOT"/avda_*_*.deb; do
+    [ -f "$deb" ] || continue
+    log "Package details: $(basename "$deb")"
+    dpkg-deb --info "$deb" | sed 's/^/  /' || true
+  done
+fi
+
+log "Debian package created."
+log "Package: ${DEB_PATH#"$REPO_ROOT"/}"
+log "Build finished."
